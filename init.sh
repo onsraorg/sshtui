@@ -55,11 +55,25 @@ apply_sysctl() {
   fi
 }
 
-cat > /etc/sysctl.d/99-init.conf <<'EOF'
-net.core.rmem_max=600000000
-net.core.wmem_max=600000000
+mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+if [[ ! $mem_kib =~ ^[0-9]+$ ]]; then
+  echo '无法读取物理内存大小。' >&2
+  exit 1
+fi
+# 无带宽和 RTT 实测值时，只按内存设置上限，不放大每个连接的初始缓冲区。
+buf_max=$((mem_kib * 32)) # 物理内存字节数 / 32
+if (( buf_max < 4194304 )); then buf_max=4194304; fi
+if (( buf_max > 268435456 )); then buf_max=268435456; fi
+
+sysctl_conf=/etc/sysctl.d/99-init.conf
+tmp_conf=$(mktemp "${sysctl_conf}.XXXXXX")
+trap 'rm -f "$tmp_conf"' EXIT
+cat > "$tmp_conf" <<EOF
+net.core.rmem_max=$buf_max
+net.core.wmem_max=$buf_max
 net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_moderate_rcvbuf=1
+net.ipv4.tcp_mtu_probing=1
 net.core.somaxconn=65535
 net.ipv4.tcp_max_syn_backlog=65535
 net.core.netdev_max_backlog=65535
@@ -70,14 +84,27 @@ vm.overcommit_memory=1
 fs.inotify.max_user_watches=524288
 fs.file-max=2097152
 EOF
+for key in net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do
+  if values=$(sysctl -n "$key" 2>/dev/null); then
+    read -r minimum initial _ <<< "$values"
+    if (( initial <= buf_max )); then
+      printf '%s=%s %s %s\n' "$key" "$minimum" "$initial" "$buf_max" >> "$tmp_conf"
+    else
+      echo "警告: $key 默认值高于计算上限，保留内核设置。" >&2
+    fi
+  fi
+done
 modprobe tcp_bbr 2>/dev/null || true
-apply_sysctl /etc/sysctl.d/99-init.conf
-
-mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-if [[ ! $mem_kib =~ ^[0-9]+$ ]]; then
-  echo '无法读取物理内存大小。' >&2
-  exit 1
+if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null) " == *' bbr '* ]]; then
+  echo 'net.ipv4.tcp_congestion_control=bbr' >> "$tmp_conf"
+else
+  echo '内核未提供 BBR，保留当前 TCP 拥塞控制算法。' >&2
 fi
+chmod 644 "$tmp_conf"
+mv -f "$tmp_conf" "$sysctl_conf"
+trap - EXIT
+apply_sysctl "$sysctl_conf"
+
 if (( mem_kib < 2 * 1024 * 1024 )); then
   if [[ $(awk 'NR > 1 {print; exit}' /proc/swaps) ]]; then
     echo '已有启用的 swap，跳过创建。'
